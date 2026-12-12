@@ -3,8 +3,9 @@
  * nsm: a local memory for AI agents. One SQLite file under ~/.nsm, optional on-device models.
  *
  *   nsm serve                         MCP server on stdio (what your agent harness runs)
- *   nsm remember "<text>" [--pin] [--global]   store a memory or pinned rule for this folder's project (or everywhere)
- *   nsm recall "<query>" [--k N] [--json]
+ *   nsm remember "<text>" [--pin] [--global] [--replaces=<id>] [--occurred=<date>]
+ *                                     store a memory or pinned rule for this folder's project (or everywhere)
+ *   nsm recall "<query>" [--k N] [--json] [--after=<date>] [--before=<date>] [--as-of=<date>]
  *   nsm scope <id> global|project     move a memory to everywhere, or to the current folder's project
  *   nsm forget <id>
  *   nsm list [--pinned] [--archived] [--limit N]
@@ -19,6 +20,7 @@ import { MemoryStore } from "../src/app/store.js";
 import { loadConfig, saveConfig, nsmHome, dbPath, modelDir } from "../src/app/paths.js";
 import { LocalEmbedder, LocalReranker } from "../src/neural/local.js";
 import { serve, SERVER_VERSION } from "../src/mcp/server.js";
+import { parseDateArg } from "../src/app/time.js";
 
 const argv = process.argv.slice(2);
 const command = argv[0];
@@ -32,6 +34,7 @@ for (const a of argv.slice(1)) {
 }
 const log = (s: string) => process.stderr.write(s + "\n");
 const out = (s: string) => process.stdout.write(s + "\n");
+const str = (k: string) => (typeof flags[k] === "string" ? (flags[k] as string) : undefined);
 
 async function main() {
   switch (command) {
@@ -51,8 +54,12 @@ async function main() {
         pinned: flags.pin === true,
         source: typeof flags.source === "string" ? flags.source : "cli",
         scope: flags.global === true ? "global" : undefined,
+        replaces: str("replaces"),
+        occurredAt: parseDateArg(str("occurred")),
       });
       out(r.duplicate ? `already remembered: ${r.id} (${r.project})` : `remembered: ${r.id}${flags.pin ? " (pinned)" : ""} (${r.project})`);
+      if (r.replaced) out(`superseded: ${r.replaced}`);
+      for (const m of r.similar) out(`similar: (${m.occurredAt.slice(0, 10)}) ${m.text}  [id: ${m.id}]`);
       await store.close();
       return;
     }
@@ -60,7 +67,10 @@ async function main() {
       const query = positional.join(" ").trim();
       if (!query) throw new Error('usage: nsm recall "<query>" [--k=N] [--json]');
       const store = new MemoryStore({ autoSweep: true, folder: process.cwd() });
-      const r = await store.recall(query, typeof flags.k === "string" ? Number(flags.k) : undefined, { activeOnly: flags["active-only"] === true });
+      const r = await store.recall(query, typeof flags.k === "string" ? Number(flags.k) : undefined, {
+        activeOnly: flags["active-only"] === true,
+        time: { after: parseDateArg(str("after")), before: parseDateArg(str("before")), asOf: parseDateArg(str("as-of"), true) },
+      });
       out(flags.json ? JSON.stringify(r, null, 2) : r.prompt);
       log(`[nsm] ${r.memories.length} memories, ${r.pinned.length} pinned, ${r.flags.length} flags, ${r.latencyMs.toFixed(0)} ms${r.neural ? ", local models" : ""}`);
       await store.close();
@@ -170,7 +180,9 @@ async function main() {
       out(`nsm ${SERVER_VERSION}: a local memory for AI agents\n\n` +
         `  nsm serve                          MCP server on stdio\n` +
         `  nsm remember "<text>" [--pin] [--global]  store a memory or pinned rule for this project (or everywhere)\n` +
+        `      [--replaces=<id>] [--occurred=<date>]  mark an older memory as replaced; say when it happened\n` +
         `  nsm recall "<query>" [--k=N]       what do I know about ...\n` +
+        `      [--after=<date>] [--before=<date>] [--as-of=<date>]  limit to a period, or to what held at a date\n` +
         `  nsm scope <id> global|project      move a memory to everywhere / to this folder's project\n` +
         `  nsm forget <id>\n` +
         `  nsm list [--pinned] [--archived] [--limit=N]\n` +

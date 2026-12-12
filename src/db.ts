@@ -32,9 +32,35 @@ export interface MemoryRecord {
   archivedAt: number | null;
   /** The project it belongs to (see src/app/project.ts), or null for everywhere. */
   project: string | null;
+  /** The memory that replaced this one (nsm_remember `replaces`), and when that newer statement took effect. */
+  supersededBy: string | null;
+  supersededAt: number | null;
 }
 
-export type LifecyclePatch = Partial<Pick<MemoryRecord, "strength" | "strengthAt" | "boosts" | "lastRecalledAt" | "state" | "archivedAt" | "project">>;
+/**
+ * Time bounds for retrieval, in epoch ms on `occurredAt`: `after` inclusive, `before` exclusive. `asOf` keeps
+ * what had happened by then and was not yet superseded at that moment.
+ */
+export interface TimeFilter {
+  after?: number;
+  before?: number;
+  asOf?: number;
+}
+
+export function hasTimeFilter(t: TimeFilter | undefined): t is TimeFilter {
+  return Boolean(t) && (t!.after !== undefined || t!.before !== undefined || t!.asOf !== undefined);
+}
+
+/** Whether a memory falls inside the filter (the predicate the SQL clause in `timeClause` expresses). */
+export function inTime(m: Pick<MemoryRecord, "occurredAt" | "supersededAt">, t: TimeFilter | undefined): boolean {
+  if (!t) return true;
+  if (t.after !== undefined && m.occurredAt < t.after) return false;
+  if (t.before !== undefined && m.occurredAt >= t.before) return false;
+  if (t.asOf !== undefined && (m.occurredAt > t.asOf || (m.supersededAt !== null && m.supersededAt <= t.asOf))) return false;
+  return true;
+}
+
+export type LifecyclePatch = Partial<Pick<MemoryRecord, "strength" | "strengthAt" | "boosts" | "lastRecalledAt" | "state" | "archivedAt" | "project" | "supersededBy" | "supersededAt">>;
 
 const STOP_WORDS = new Set([
   "a", "an", "the", "and", "or", "in", "on", "at", "to", "for", "of", "with", "by", "from",
@@ -69,6 +95,7 @@ interface Row {
   seq: number; id: string; text: string; pinned: number; source: string; created_at: number; occurred_at: number;
   episode: number | null; ordinal: number | null; importance: string; strength: number; strength_at: number;
   boosts: number; last_recalled_at: number | null; state: string; archived_at: number | null; project: string | null;
+  superseded_by: string | null; superseded_at: number | null;
 }
 
 function fromRow(r: Row): MemoryRecord {
@@ -77,13 +104,28 @@ function fromRow(r: Row): MemoryRecord {
     episode: r.episode, ordinal: r.ordinal, importance: r.importance as Importance, strength: r.strength,
     strengthAt: r.strength_at, boosts: r.boosts, lastRecalledAt: r.last_recalled_at,
     state: r.state === "archived" ? "archived" : "active", archivedAt: r.archived_at, project: r.project ?? null,
+    supersededBy: r.superseded_by ?? null, supersededAt: r.superseded_at ?? null,
   };
 }
 
 const COLUMNS: Record<keyof LifecyclePatch, string> = {
   strength: "strength", strengthAt: "strength_at", boosts: "boosts", lastRecalledAt: "last_recalled_at", state: "state", archivedAt: "archived_at",
-  project: "project",
+  project: "project", supersededBy: "superseded_by", supersededAt: "superseded_at",
 };
+
+/** SQL form of `inTime` for the FTS legs (appended to a WHERE clause over `memories m`). */
+function timeClause(t: TimeFilter | undefined): { sql: string; params: number[] } {
+  if (!t) return { sql: "", params: [] };
+  let sql = "";
+  const params: number[] = [];
+  if (t.after !== undefined) { sql += " AND m.occurred_at >= ?"; params.push(t.after); }
+  if (t.before !== undefined) { sql += " AND m.occurred_at < ?"; params.push(t.before); }
+  if (t.asOf !== undefined) {
+    sql += " AND m.occurred_at <= ? AND (m.superseded_at IS NULL OR m.superseded_at > ?)";
+    params.push(t.asOf, t.asOf);
+  }
+  return { sql, params };
+}
 
 export class MemoryDB {
   readonly path: string;
@@ -141,6 +183,10 @@ export class MemoryDB {
     // 3.0 databases predate project scopes: their memories stay global (project NULL).
     const columns = (this.db.query("PRAGMA table_info(memories)").all() as { name: string }[]).map((c) => c.name);
     if (!columns.includes("project")) this.db.run("ALTER TABLE memories ADD COLUMN project TEXT");
+    // 3.1 and earlier have no supersession: nothing is superseded.
+    if (!columns.includes("superseded_by")) this.db.run("ALTER TABLE memories ADD COLUMN superseded_by TEXT");
+    if (!columns.includes("superseded_at")) this.db.run("ALTER TABLE memories ADD COLUMN superseded_at INTEGER");
+    this.db.run("CREATE INDEX IF NOT EXISTS memories_occurred ON memories(occurred_at)");
     this.migrateFromV2();
   }
 
@@ -246,18 +292,18 @@ export class MemoryDB {
   }
 
   /** Unpinned memories of `episode` with ordinals in [from, to]. */
-  episodeRange(episode: number, from: number, to: number): MemoryRecord[] {
+  episodeRange(episode: number, from: number, to: number, time?: TimeFilter): MemoryRecord[] {
     const ids = this.db.query("SELECT id FROM memories WHERE episode = ? AND ordinal BETWEEN ? AND ? AND pinned = 0 ORDER BY ordinal, seq")
       .all(episode, from, to) as { id: string }[];
-    return ids.map((r) => this.get(r.id)).filter((m): m is MemoryRecord => Boolean(m));
+    return ids.map((r) => this.get(r.id)).filter((m): m is MemoryRecord => Boolean(m) && inTime(m!, time));
   }
 
   insert(m: MemoryRecord): void {
     this.db.query(`INSERT INTO memories
-      (id, text, pinned, source, created_at, occurred_at, episode, ordinal, importance, strength, strength_at, boosts, last_recalled_at, state, archived_at, project)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      (id, text, pinned, source, created_at, occurred_at, episode, ordinal, importance, strength, strength_at, boosts, last_recalled_at, state, archived_at, project, superseded_by, superseded_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
       m.id, m.text, m.pinned ? 1 : 0, m.source, m.createdAt, m.occurredAt, m.episode, m.ordinal, m.importance,
-      m.strength, m.strengthAt, m.boosts, m.lastRecalledAt, m.state, m.archivedAt, m.project,
+      m.strength, m.strengthAt, m.boosts, m.lastRecalledAt, m.state, m.archivedAt, m.project, m.supersededBy ?? null, m.supersededAt ?? null,
     );
     if (this.cache) {
       this.fresh();
@@ -324,10 +370,11 @@ export class MemoryDB {
 
   // ---- retrieval legs (pinned rules are never ranked) ----
 
-  private fts(match: string, limit: number): string[] {
+  private fts(match: string, limit: number, time?: TimeFilter): string[] {
+    const { sql, params } = timeClause(time);
     try {
       const rows = this.db.query(`SELECT m.id FROM memories_fts f JOIN memories m ON m.seq = f.rowid
-        WHERE memories_fts MATCH ? AND m.pinned = 0 ORDER BY f.rank LIMIT ?`).all(match, limit) as { id: string }[];
+        WHERE memories_fts MATCH ? AND m.pinned = 0${sql} ORDER BY f.rank LIMIT ?`).all(match, ...params, limit) as { id: string }[];
       return rows.map((r) => r.id);
     } catch {
       return [];
@@ -335,26 +382,26 @@ export class MemoryDB {
   }
 
   /** Porter-stemmed BM25 over the query's content words, OR'd (prefix-matched by default). */
-  searchBM25(query: string, limit: number, prefix: boolean = true): string[] {
+  searchBM25(query: string, limit: number, prefix: boolean = true, time?: TimeFilter): string[] {
     const tokens = searchTokens(query);
     if (tokens.length === 0) return [];
-    return this.fts(tokens.map((t) => `"${t}"${prefix ? "*" : ""}`).join(" OR "), limit);
+    return this.fts(tokens.map((t) => `"${t}"${prefix ? "*" : ""}`).join(" OR "), limit, time);
   }
 
   /** Adjacent query word pairs as FTS phrases. */
-  searchPhrases(query: string, limit: number): string[] {
+  searchPhrases(query: string, limit: number, time?: TimeFilter): string[] {
     const pairs = phrasePairs(query);
     if (pairs.length === 0) return [];
-    return this.fts(pairs.map(([a, b]) => `"${a} ${b}"`).join(" OR "), limit);
+    return this.fts(pairs.map(([a, b]) => `"${a} ${b}"`).join(" OR "), limit, time);
   }
 
   /** Memories containing query tokens as substrings, by how many they contain (ties: oldest first). */
-  searchSubstrings(tokens: string[], limit: number): { id: string; count: number }[] {
+  searchSubstrings(tokens: string[], limit: number, time?: TimeFilter): { id: string; count: number }[] {
     if (tokens.length === 0) return [];
     const { rows, lower } = this.loaded();
     const hits: { id: string; count: number }[] = [];
     for (const m of rows) {
-      if (m.pinned) continue;
+      if (m.pinned || (time && !inTime(m, time))) continue;
       const text = lower.get(m.id)!;
       let count = 0;
       for (const t of tokens) if (text.includes(t)) count++;
@@ -364,10 +411,15 @@ export class MemoryDB {
   }
 
   /** Brute-force cosine over unit vectors; hits must share some direction with the query. */
-  searchDense(queryVec: Float32Array, limit: number): string[] {
+  searchDense(queryVec: Float32Array, limit: number, time?: TimeFilter): string[] {
     const hits: { id: string; s: number }[] = [];
+    const index = time ? this.index() : null;
     for (const [id, vec] of this.vectors()) {
       if (vec.length !== queryVec.length) continue;
+      if (index) {
+        const m = index.get(id);
+        if (!m || !inTime(m, time)) continue;
+      }
       let s = 0;
       for (let i = 0; i < vec.length; i++) s += vec[i]! * queryVec[i]!;
       if (s > 0) hits.push({ id, s });

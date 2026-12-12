@@ -1,5 +1,6 @@
 import { Retriever } from "../retrieval.js";
-import type { MemoryRecord } from "../db.js";
+import { hasTimeFilter, type MemoryRecord, type TimeFilter } from "../db.js";
+import { inSpans, querySpans } from "./time.js";
 import type { NeuralConfig } from "../neural/types.js";
 import { LocalEmbedder, LocalReranker } from "../neural/local.js";
 import { dbPath, loadConfig, modelDir, type NsmConfig } from "./paths.js";
@@ -33,11 +34,27 @@ export interface Memory {
   state: "active" | "archived";
   /** The project's folder name, or "global". */
   project: string;
+  /** Id of the memory that replaced this one, and when (ISO), or null. */
+  supersededBy: string | null;
+  supersededAt: string | null;
 }
 
 export interface RecallItem extends Memory {
   score: number;
   reasons: string[];
+  /** Near-identical memories folded into this one (the newest is shown), oldest first. */
+  alsoSaid?: { id: string; occurredAt: string }[];
+  /** Set on an older memory about the same subject as a newer one in the same recall: the newer one's id. */
+  earlierOf?: string;
+}
+
+/** A stored memory close to one just saved, returned so the calling agent can decide whether it replaces it. */
+export interface SimilarMemory {
+  id: string;
+  text: string;
+  occurredAt: string;
+  similarity: number;
+  superseded: boolean;
 }
 
 export interface RecallResult {
@@ -50,6 +67,15 @@ export interface RecallResult {
   neural: boolean;
   /** The project recall was scoped to (folder name), or null when none was known. */
   project: string | null;
+  /** The time bounds applied, if any (ISO); results are then in date order, oldest first. */
+  time: { after?: string; before?: string; asOf?: string } | null;
+}
+
+/** recall options for time: epoch ms bounds on when a memory happened (see TimeFilter). */
+export interface RecallTime {
+  after?: number;
+  before?: number;
+  asOf?: number;
 }
 
 /** Where the caller is working: decides the project of new memories and which pinned rules apply. */
@@ -103,6 +129,20 @@ export const OTHER_PROJECT_WEIGHT = 0.5;
  * a mixed store score about -11 to -12.
  */
 export const DEFAULT_RERANK_FLOOR: number | null = -11;
+/** Relevance multiplier for a memory a newer one replaced (it stays findable, below its replacement). */
+export const SUPERSEDED_WEIGHT = 0.3;
+/** Relevance multiplier (capped at 1) for memories from a span of time the query names ("in March"). */
+export const QUERY_DATE_BOOST = 1.25;
+/**
+ * Similarity floors, cosine with vectors and word-overlap Jaccard without. "Topic": returned as `similar` on
+ * write and grouped as statements on the same subject on recall. "Same": folded into one result. Untuned:
+ * chosen by hand, to be set from labelled pairs of a real store.
+ */
+export const SIMILARITY = {
+  topic: { cosine: 0.8, lexical: 0.35 },
+  same: { cosine: 0.92, lexical: 0.8 },
+};
+export const SIMILAR_MAX = 3;
 
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
@@ -178,6 +218,8 @@ export class MemoryStore {
       strength: this.strengthOf(m, now),
       state: m.state,
       project: projectName(m.project),
+      supersededBy: m.supersededBy,
+      supersededAt: m.supersededAt === null ? null : new Date(m.supersededAt).toISOString(),
     };
   }
 
@@ -205,13 +247,23 @@ export class MemoryStore {
        * everywhere. For pinned rules this decides where they are delivered.
        */
       scope?: "project" | "global";
+      /**
+       * Id of a memory this one replaces (the user changed their mind, a fact changed). The old memory keeps
+       * its text and is marked superseded as of this one's `occurredAt`; recall ranks it lower and labels it.
+       */
+      replaces?: string;
     } & Where = {},
-  ): Promise<{ id: string; duplicate: boolean; project: string }> {
+  ): Promise<{ id: string; duplicate: boolean; project: string; similar: SimilarMemory[]; replaced: string | null }> {
     const clean = text.trim();
     if (!clean) throw new Error("empty memory");
+    const old = options.replaces ? this.db.get(options.replaces) : undefined;
+    if (options.replaces && !old) throw new Error(`no memory with id ${options.replaces} to replace`);
     if (!options.allowDuplicate) {
       const existing = this.db.findByText(clean);
-      if (existing) return { id: existing.id, duplicate: true, project: projectName(existing.project) };
+      if (existing) {
+        const replaced = old && old.id !== existing.id ? this.supersede(old, existing) : null;
+        return { id: existing.id, duplicate: true, project: projectName(existing.project), similar: [], replaced };
+      }
     }
     const project = options.scope === "global" ? null : this.projectOf(options);
     const pinned = options.pinned === true;
@@ -232,7 +284,71 @@ export class MemoryStore {
       project,
     });
     if (this.neural) await this.retriever.embedPending();
-    return { id: memory.id, duplicate: false, project: projectName(project) };
+    const replaced = old ? this.supersede(old, memory) : null;
+    const similar = pinned ? [] : this.similarTo(memory, options.replaces);
+    return { id: memory.id, duplicate: false, project: projectName(project), similar, replaced };
+  }
+
+  /** Mark `old` as replaced by `by`, from the time `by` happened. The text of both is kept. */
+  private supersede(old: MemoryRecord, by: MemoryRecord): string {
+    this.db.update(old.id, { supersededBy: by.id, supersededAt: Math.max(by.occurredAt, old.occurredAt) });
+    return old.id;
+  }
+
+  /** Similarity of two memories: cosine when both have vectors, else word-overlap Jaccard. */
+  private pairSimilarity(): (a: MemoryRecord, b: MemoryRecord) => { s: number; kind: "cosine" | "lexical" } {
+    const vectors = this.db.vectors();
+    return (a, b) => {
+      const va = vectors.get(a.id);
+      const vb = vectors.get(b.id);
+      if (va && vb && va.length === vb.length) {
+        let s = 0;
+        for (let i = 0; i < va.length; i++) s += va[i]! * vb[i]!;
+        return { s, kind: "cosine" };
+      }
+      const A = this.wordsOf(a), B = this.wordsOf(b);
+      if (A.size === 0 || B.size === 0) return { s: 0, kind: "lexical" };
+      let inter = 0;
+      for (const w of A) if (B.has(w)) inter++;
+      return { s: inter / (A.size + B.size - inter), kind: "lexical" };
+    };
+  }
+
+  private static over(sim: { s: number; kind: "cosine" | "lexical" }, floor: { cosine: number; lexical: number }): boolean {
+    return sim.s >= floor[sim.kind];
+  }
+
+  /**
+   * Up to SIMILAR_MAX stored memories in the same scope that are close to `m`: cosine over the cached vectors
+   * when `m` has one, else Jaccard through the word postings (only memories sharing a word are compared).
+   */
+  private similarTo(m: MemoryRecord, skip?: string): SimilarMemory[] {
+    const inScope = (o: MemoryRecord) => !o.pinned && o.id !== m.id && o.id !== skip && (m.project === null || o.project === null || o.project === m.project);
+    const vectors = this.db.vectors();
+    const mv = vectors.get(m.id);
+    const found: { m: MemoryRecord; s: number }[] = [];
+    if (mv) {
+      const index = this.db.index();
+      for (const [id, v] of vectors) {
+        if (v.length !== mv.length) continue;
+        const o = index.get(id);
+        if (!o || !inScope(o)) continue;
+        let s = 0;
+        for (let i = 0; i < v.length; i++) s += v[i]! * mv[i]!;
+        if (s >= SIMILARITY.topic.cosine) found.push({ m: o, s });
+      }
+    } else {
+      const candidates = this.sharingAWord([m], [...this.db.all().filter(inScope), m]).filter((o) => o.id !== m.id) as MemoryRecord[];
+      const jaccard = this.postingsJaccard();
+      for (const o of candidates) {
+        const s = jaccard(m, o);
+        if (s >= SIMILARITY.topic.lexical) found.push({ m: o, s });
+      }
+    }
+    return found
+      .sort((a, b) => b.s - a.s || b.m.occurredAt - a.m.occurredAt)
+      .slice(0, SIMILAR_MAX)
+      .map(({ m: o, s }) => ({ id: o.id, text: o.text, occurredAt: new Date(o.occurredAt).toISOString(), similarity: Math.round(s * 1000) / 1000, superseded: o.supersededBy !== null }));
   }
 
   /**
@@ -242,13 +358,20 @@ export class MemoryStore {
    * with the reranker, ones it scores below the floor are left out. `activeOnly` leaves long-term
    * (archived) memories out.
    */
-  async recall(query: string, k?: number, options: { activeOnly?: boolean; flags?: boolean } & Where = {}): Promise<RecallResult> {
+  async recall(
+    query: string,
+    k?: number,
+    options: { activeOnly?: boolean; flags?: boolean; time?: RecallTime } & Where = {},
+  ): Promise<RecallResult> {
     const start = performance.now();
     if (this.autoSweep) this.sweepIfDue();
     const now = this.now();
     const limit = k ?? this.config.k;
+    const time: TimeFilter | undefined = hasTimeFilter(options.time) ? options.time : undefined;
     // Without models, rank a pool of 3k (at least 20); with them, the reranker's pool (library default 100).
-    const result = await this.retriever.search(query, { limit: this.neural ? undefined : Math.max(limit * 3, 20) });
+    const result = await this.retriever.search(query, { limit: this.neural ? undefined : Math.max(limit * 3, 20), time });
+    // Dates named in the query boost memories from then; explicit bounds replace that.
+    const spans = time ? [] : querySpans(query, now);
 
     const current = this.projectOf(options);
     const applies = (m: MemoryRecord) => m.project === null || m.project === current;
@@ -258,17 +381,37 @@ export class MemoryStore {
     const relevanceOf = (score: number) => (result.reranked ? 1 / (1 + Math.exp(-score)) : Math.max(0, score) / top);
     const floor = result.reranked ? this.rerankFloor : null;
 
-    const ranked = result.hits
+    const sorted = result.hits
       .filter((h) => !(options.activeOnly && h.memory.state === "archived"))
       .filter((h) => floor === null || h.score >= floor)
       .map((h) => {
-        const relevance = relevanceOf(h.score) * (current !== null && !applies(h.memory) ? OTHER_PROJECT_WEIGHT : 1);
-        return { ...h, final: rankScore(relevance, this.strengthOf(h.memory, now)) };
+        const m = h.memory;
+        const reasons = [...h.reasons];
+        let relevance = relevanceOf(h.score) * (current !== null && !applies(m) ? OTHER_PROJECT_WEIGHT : 1);
+        // Under `asOf`, anything superseded by then was filtered out, so no penalty applies.
+        if (m.supersededAt !== null && time?.asOf === undefined) {
+          relevance *= SUPERSEDED_WEIGHT;
+          reasons.push("Superseded");
+        }
+        if (spans.length && inSpans(m.occurredAt, spans)) {
+          relevance = Math.min(1, relevance * QUERY_DATE_BOOST);
+          reasons.push("Date named in query");
+        }
+        // With time bounds, decay would penalise exactly the old memories being asked for: rank on relevance.
+        const final = time ? relevance : rankScore(relevance, this.strengthOf(m, now));
+        return { memory: m, reasons, final };
       })
-      .sort((a, b) => b.final - a.final)
-      .slice(0, limit);
+      .sort((a, b) => b.final - a.final);
 
-    const memories: RecallItem[] = ranked.map((h) => ({ ...this.toMemory(h.memory, now), score: h.final, reasons: h.reasons }));
+    // A query about a period asks for then, not for the latest: no newest-first grouping.
+    const ranked = this.collapseAndGroup(sorted, limit, time ? "date" : spans.length ? "score" : "grouped");
+    const memories: RecallItem[] = ranked.map((h) => ({
+      ...this.toMemory(h.memory, now),
+      score: h.final,
+      reasons: h.reasons,
+      ...(h.alsoSaid.length ? { alsoSaid: h.alsoSaid.map((d) => ({ id: d.id, occurredAt: new Date(d.occurredAt).toISOString() })) } : {}),
+      ...(h.earlierOf ? { earlierOf: h.earlierOf } : {}),
+    }));
     const recalled = ranked.map((h) => h.memory);
     if (this.reinforce) this.reinforceRecall(recalled, now);
     const flags = options.flags === false ? [] : this.absenceFlagsFor(recalled, now);
@@ -277,11 +420,65 @@ export class MemoryStore {
       pinned,
       memories,
       flags,
-      prompt: formatPrompt(pinned, memories, flags),
+      prompt: formatPrompt(pinned, memories, flags, { dateOrder: Boolean(time) }),
       latencyMs: performance.now() - start,
       neural: this.neural,
       project: current === null ? null : projectName(current),
+      time: time ? isoTime(time) : null,
     };
+  }
+
+  /**
+   * Fold near-identical memories into their newest (so repeats do not use up k), keep the best `limit`, then
+   * order them: by date with time bounds; by score when the query names a date; otherwise by score, with
+   * memories of one project on the same subject from different dates placed together, newest first, the older
+   * ones marked as earlier statements.
+   */
+  private collapseAndGroup(
+    sorted: { memory: MemoryRecord; reasons: string[]; final: number }[],
+    limit: number,
+    order: "date" | "score" | "grouped",
+  ): { memory: MemoryRecord; reasons: string[]; final: number; alsoSaid: MemoryRecord[]; earlierOf?: string }[] {
+    const sim = this.pairSimilarity();
+    const vectors = this.db.vectors();
+    const same = (a: MemoryRecord, b: MemoryRecord) => sameStatement(a, b, vectors);
+    type Cluster = { memory: MemoryRecord; reasons: string[]; final: number; alsoSaid: MemoryRecord[]; earlierOf?: string };
+    const clusters: Cluster[] = [];
+    for (const h of sorted) {
+      const twin = clusters.find((c) => same(c.memory, h.memory));
+      if (twin) {
+        // Keep the newest wording on show, at the cluster's best score.
+        if (h.memory.occurredAt > twin.memory.occurredAt) {
+          twin.alsoSaid.push(twin.memory);
+          twin.memory = h.memory;
+          twin.reasons = h.reasons;
+        } else twin.alsoSaid.push(h.memory);
+        continue;
+      }
+      if (clusters.length < limit) clusters.push({ ...h, alsoSaid: [] });
+    }
+    for (const c of clusters) c.alsoSaid.sort((a, b) => a.occurredAt - b.occurredAt);
+    if (order === "date") return clusters.sort((a, b) => a.memory.occurredAt - b.memory.occurredAt);
+    if (order === "score") return clusters;
+
+    const groups: Cluster[][] = [];
+    for (const c of clusters) {
+      // Only within one project: two projects deploying to different places is not a contradiction.
+      const g = groups.find((members) => members.some((o) => o.memory.project === c.memory.project && MemoryStore.over(sim(o.memory, c.memory), SIMILARITY.topic)));
+      if (g) g.push(c);
+      else groups.push([c]);
+    }
+    const out: Cluster[] = [];
+    const day = (t: number) => Math.floor(t / DAY);
+    for (const g of groups) {
+      g.sort((a, b) => b.memory.occurredAt - a.memory.occurredAt);
+      const newest = g[0]!;
+      for (const c of g) {
+        if (c !== newest && day(c.memory.occurredAt) < day(newest.memory.occurredAt)) c.earlierOf = newest.memory.id;
+        out.push(c);
+      }
+    }
+    return out;
   }
 
   /** Reinforce what was recalled, and spread a smaller reinforcement to each seed's associates. */
@@ -396,9 +593,13 @@ export class MemoryStore {
     return all.filter((m) => near.has(m.id));
   }
 
+  /** Delete a memory. Memories it had replaced stop being marked superseded. */
   forget(id: string): boolean {
     this.wordSets.delete(id);
-    return this.db.delete(id);
+    const replaced = this.db.all().filter((m) => m.supersededBy === id).map((m) => m.id);
+    const done = this.db.delete(id);
+    if (done) for (const r of replaced) this.db.update(r, { supersededBy: null, supersededAt: null });
+    return done;
   }
 
   /** Move a memory to the project of `folder`, or make it global (folder null). */
@@ -477,7 +678,53 @@ export class MemoryStore {
   }
 }
 
-export function formatPrompt(pinned: Memory[], memories: RecallItem[], flags: AbsenceFlag[] = []): string {
+/** Every lowercased word and number, for near-duplicate checks (short words and digits count here). */
+const tokenCache = new Map<string, string[]>();
+function allTokens(text: string): string[] {
+  let t = tokenCache.get(text);
+  if (!t) {
+    t = text.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+    if (tokenCache.size > 50_000) tokenCache.clear();
+    tokenCache.set(text, t);
+  }
+  return t;
+}
+
+/**
+ * Whether two memories say the same thing: the same numbers (a changed number is a changed fact), then
+ * cosine >= SIMILARITY.same.cosine when both have vectors, else Jaccard over all tokens >= the lexical floor.
+ */
+export function sameStatement(a: { id: string; text: string }, b: { id: string; text: string }, vectors?: ReadonlyMap<string, Float32Array>): boolean {
+  const ta = allTokens(a.text), tb = allTokens(b.text);
+  const nums = (t: string[]) => t.filter((w) => /\d/.test(w)).sort().join(" ");
+  if (nums(ta) !== nums(tb)) return false;
+  const va = vectors?.get(a.id), vb = vectors?.get(b.id);
+  if (va && vb && va.length === vb.length) {
+    let s = 0;
+    for (let i = 0; i < va.length; i++) s += va[i]! * vb[i]!;
+    return s >= SIMILARITY.same.cosine;
+  }
+  const A = new Set(ta), B = new Set(tb);
+  if (A.size === 0 || B.size === 0) return false;
+  let inter = 0;
+  for (const w of A) if (B.has(w)) inter++;
+  return inter / (A.size + B.size - inter) >= SIMILARITY.same.lexical;
+}
+
+function isoTime(t: TimeFilter): { after?: string; before?: string; asOf?: string } {
+  const iso = (v: number | undefined) => (v === undefined ? undefined : new Date(v).toISOString());
+  return Object.fromEntries(Object.entries({ after: iso(t.after), before: iso(t.before), asOf: iso(t.asOf) }).filter(([, v]) => v !== undefined));
+}
+
+function memoryLine(m: RecallItem): string {
+  const notes: string[] = [];
+  if (m.alsoSaid?.length) notes.push(`said on ${m.alsoSaid.length + 1} dates, also ${m.alsoSaid.map((d) => d.occurredAt.slice(0, 10)).join(", ")}`);
+  if (m.supersededAt) notes.push(`superseded ${m.supersededAt.slice(0, 10)} by ${m.supersededBy}`);
+  const line = `(${m.occurredAt.slice(0, 10)}) ${m.text}${notes.length ? ` (${notes.join("; ")})` : ""}  [id: ${m.id}]`;
+  return m.earlierOf ? `  - earlier statement on the same subject: ${line}` : `• ${line}`;
+}
+
+export function formatPrompt(pinned: Memory[], memories: RecallItem[], flags: AbsenceFlag[] = [], options: { dateOrder?: boolean } = {}): string {
   const sections: string[] = [];
   if (pinned.length) {
     sections.push("[PINNED RULES]\n" + pinned.map((p) => `• ${p.text}`).join("\n"));
@@ -487,7 +734,7 @@ export function formatPrompt(pinned: Memory[], memories: RecallItem[], flags: Ab
   }
   if (memories.length) {
     sections.push(
-      "[MEMORIES]\n" + memories.map((m) => `• (${m.occurredAt.slice(0, 10)}) ${m.text}  [id: ${m.id}]`).join("\n"),
+      `[MEMORIES${options.dateOrder ? ", oldest first" : ""}]\n` + memories.map(memoryLine).join("\n"),
     );
   }
   if (sections.length === 0) return "(no memories match)";

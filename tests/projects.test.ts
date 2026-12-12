@@ -121,6 +121,22 @@ describe("project-scoped memories", () => {
     }
   });
 
+  it("never ranks memories the reranker did not read above ones it did", async () => {
+    // Regression: the pool past rerankCandidates kept its fused score (~0.02), which the logit sigmoid turned
+    // into relevance ~0.5, above an on-topic memory the reranker scored -3.35 (relevance ~0.03).
+    const flat: Reranker = { name: "fake", async score(_q, texts) { return texts.map(() => -3.35); } };
+    const store = open({ models: { reranker: flat, rerankCandidates: 2 }, rerankFloor: null, folder: alpha });
+    try {
+      await store.remember("The deploy target for alpha is Railway", { folder: alpha });
+      for (let i = 0; i < 6; i++) await store.remember(`Beta note ${i}: deploy target checklist`, { folder: beta });
+      const r = await store.recall("deploy target", 10, { folder: alpha });
+      expect(r.memories.length).toBe(2);
+      for (const m of r.memories) expect(m.reasons.some((x) => x.startsWith("Rerank"))).toBe(true);
+    } finally {
+      await store.close();
+    }
+  });
+
   it("MCP tools take folder and scope", async () => {
     const store = open();
     try {

@@ -82,7 +82,9 @@ must apply every time.
 
 **Keep it clean.** Do not save small talk, temporary debugging detail, anything the repository or git
 history already records, or secrets of any kind (keys, tokens, passwords). When I say something no longer
-holds, `nsm_forget` the old memory and remember the new one.
+holds, remember the new version with `replaces` set to the old memory's id (the old one is kept, marked
+superseded). `nsm_remember` lists similar memories already stored; if one is now outdated, replace it.
+Use `nsm_forget` only for memories that were wrong.
 
 If the `nsm` tools are not available in a session, tell me once and carry on without them.
 ```
@@ -105,9 +107,9 @@ them during a conversation. `nsm serve` is that helper. It offers four tools:
 
 | Tool | What it does |
 | :--- | :--- |
-| `nsm_recall` | Search the memory for a question or task; the global pinned rules and the current project's always come back |
-| `nsm_remember` | Save a memory or a pinned rule, for the current project or for everywhere |
-| `nsm_forget` | Delete a memory by id |
+| `nsm_recall` | Search the memory for a question or task; the global pinned rules and the current project's always come back. `after` / `before` limit it to a period, `asOf` to what held at a date |
+| `nsm_remember` | Save a memory or a pinned rule, for the current project or for everywhere. `replaces` marks an older memory as superseded; `occurredAt` dates it; the reply lists similar stored memories |
+| `nsm_forget` | Delete a memory by id (for mistakes; use `replaces` when something changed) |
 | `nsm_list` | List what is stored |
 
 Each agent starts its own `nsm serve`, and every copy reads and writes the same file,
@@ -189,6 +191,16 @@ machine). Override the location with `NSM_HOME`.
   that have faded and gone unrecalled for 90 days move to long-term: kept whole, out of the way of weak
   cues, still found by a direct question, and back in short-term once recalled. Nothing is deleted unless
   you ask.
+* **Changes over time**: a memory saved with `replaces` marks the old one superseded from the new one's
+  date. Both texts are kept; recall ranks the old one at 0.3 of its relevance and labels it. Memories of
+  one project on the same subject from different dates come back together, newest first, the older ones
+  marked "earlier statement on the same subject"; near-identical ones (same numbers, nearly the same
+  words) fold into the newest with "said on N dates". Nothing is merged or dropped at write. These
+  similarity floors are hand-set, not yet tuned on a labelled store.
+* **Time**: `after` / `before` / `asOf` are applied inside every search leg (so older matches are not
+  crowded out), decay is ignored, and results come oldest first. `asOf` leaves out what was superseded by
+  then. A date written in the query ("in March", "last week", "2026-03-14") only boosts memories from then;
+  it never filters.
 * **Absence flags**: when a routine you kept mentioning on a regular rhythm has gone quiet, recall says
   so in an `[ANOMALY FLAGS]` slot above the memories, with no model involved.
 * **PAE-shaped output**: pinned rules, anomaly flags and dated memories in labelled slots, the structure
