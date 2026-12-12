@@ -134,12 +134,19 @@ export const SUPERSEDED_WEIGHT = 0.3;
 /** Relevance multiplier (capped at 1) for memories from a span of time the query names ("in March"). */
 export const QUERY_DATE_BOOST = 1.25;
 /**
- * Similarity floors, cosine with vectors and word-overlap Jaccard without. "Topic": returned as `similar` on
- * write and grouped as statements on the same subject on recall. "Same": folded into one result. Untuned:
- * chosen by hand, to be set from labelled pairs of a real store.
+ * Similarity floors, cosine (bge-small) with vectors and word-overlap Jaccard without. Checked on a real store
+ * of 340 memories (57,630 pairs), mostly long project-status notes:
+ *   similar  returned on write for the agent to judge. Cosine 0.8 catches most "same task, later status" pairs
+ *            (about half the pairs from 0.8 to 0.85 are, the rest are sibling tasks); 28% of saves get one.
+ *   group    placed together on recall, newest first. At cosine 0.8 grouping reordered 89 of 160 results in 16
+ *            real queries; at 0.9, 11, and 7 of the 8 pairs above 0.9 were true updates. Jaccard 0.35 matched
+ *            15 pairs, 13 of them also above cosine 0.8, all same-subject updates in a sample.
+ *   same     folded into one result (with equal numbers too). No pair in that store qualified; the number rule
+ *            blocked 3 pairs above cosine 0.92 that were "built on staging" vs "shipped" of one change.
  */
 export const SIMILARITY = {
-  topic: { cosine: 0.8, lexical: 0.35 },
+  similar: { cosine: 0.8, lexical: 0.25 },
+  group: { cosine: 0.9, lexical: 0.35 },
   same: { cosine: 0.92, lexical: 0.8 },
 };
 export const SIMILAR_MAX = 3;
@@ -335,14 +342,14 @@ export class MemoryStore {
         if (!o || !inScope(o)) continue;
         let s = 0;
         for (let i = 0; i < v.length; i++) s += v[i]! * mv[i]!;
-        if (s >= SIMILARITY.topic.cosine) found.push({ m: o, s });
+        if (s >= SIMILARITY.similar.cosine) found.push({ m: o, s });
       }
     } else {
       const candidates = this.sharingAWord([m], [...this.db.all().filter(inScope), m]).filter((o) => o.id !== m.id) as MemoryRecord[];
       const jaccard = this.postingsJaccard();
       for (const o of candidates) {
         const s = jaccard(m, o);
-        if (s >= SIMILARITY.topic.lexical) found.push({ m: o, s });
+        if (s >= SIMILARITY.similar.lexical) found.push({ m: o, s });
       }
     }
     return found
@@ -463,8 +470,9 @@ export class MemoryStore {
 
     const groups: Cluster[][] = [];
     for (const c of clusters) {
-      // Only within one project: two projects deploying to different places is not a contradiction.
-      const g = groups.find((members) => members.some((o) => o.memory.project === c.memory.project && MemoryStore.over(sim(o.memory, c.memory), SIMILARITY.topic)));
+      // Only within one project (two projects deploying to different places is not a contradiction), and only
+      // against the group's first member, so groups do not chain across loosely related memories.
+      const g = groups.find((members) => members[0]!.memory.project === c.memory.project && MemoryStore.over(sim(members[0]!.memory, c.memory), SIMILARITY.group));
       if (g) g.push(c);
       else groups.push([c]);
     }

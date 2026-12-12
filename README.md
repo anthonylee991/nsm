@@ -195,8 +195,9 @@ machine). Override the location with `NSM_HOME`.
   date. Both texts are kept; recall ranks the old one at 0.3 of its relevance and labels it. Memories of
   one project on the same subject from different dates come back together, newest first, the older ones
   marked "earlier statement on the same subject"; near-identical ones (same numbers, nearly the same
-  words) fold into the newest with "said on N dates". Nothing is merged or dropped at write. These
-  similarity floors are hand-set, not yet tuned on a labelled store.
+  words) fold into the newest with "said on N dates". Nothing is merged or dropped at write. The
+  similarity floors were checked on a real store of 340 memories (see `SIMILARITY` in src/app/store.ts),
+  not on a labelled benchmark.
 * **Time**: `after` / `before` / `asOf` are applied inside every search leg (so older matches are not
   crowded out), decay is ignored, and results come oldest first. `asOf` leaves out what was superseded by
   then. A date written in the query ("in March", "last week", "2026-03-14") only boosts memories from then;
