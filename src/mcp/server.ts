@@ -1,5 +1,6 @@
 import { createInterface } from "node:readline";
-import { MemoryStore } from "../app/store.js";
+import { MemoryStore, type SimilarMemory } from "../app/store.js";
+import { parseDateArg } from "../app/time.js";
 
 /**
  * MCP server over stdio (newline-delimited JSON-RPC 2.0), the transport every local MCP client
@@ -22,7 +23,10 @@ export const TOOLS = [
       "Recall what the user has told you to remember. Call this at the start of any task, before planning, " +
       "coding, writing or answering about the user's preferences, projects, decisions or past work. Returns the " +
       "user's pinned rules (the global ones and the current project's) and the memories most relevant to the " +
-      "query, with dates and ids. Pass your working directory as `folder`. Runs locally; nothing leaves the machine.",
+      "query, with dates and ids. Pass your working directory as `folder`. For questions about a period or a past " +
+      "state (\"what did we decide in March\", \"what was the deploy target before the move\"), pass `after`/`before` " +
+      "or `asOf`: results then come oldest first. Memories marked superseded were replaced by a newer one; prefer " +
+      "the newer. Runs locally; nothing leaves the machine.",
     inputSchema: {
       type: "object",
       properties: {
@@ -31,6 +35,12 @@ export const TOOLS = [
         folder: {
           type: "string",
           description: "Your current working directory (absolute path). Decides the project: its pinned rules come back, and its memories rank first.",
+        },
+        after: { type: "string", description: "Only memories that happened on or after this date (YYYY-MM-DD or ISO datetime)." },
+        before: { type: "string", description: "Only memories that happened before this date (YYYY-MM-DD or ISO datetime)." },
+        asOf: {
+          type: "string",
+          description: "What was known and still held at this date (YYYY-MM-DD or ISO datetime): memories from after it, and ones already replaced by then, are left out.",
         },
       },
       required: ["query"],
@@ -45,7 +55,9 @@ export const TOOLS = [
       "pinned=true for rules that must apply every time (coding standards, non-negotiables). Pass your working " +
       "directory as `folder`; scope='global' for things about the user that hold in every project, scope='project' " +
       "(the default) for things about this codebase. One memory per call, one or two sentences, in the user's words " +
-      "where possible.",
+      "where possible. When it changes something already remembered, pass that memory's id as `replaces` (the old " +
+      "one is kept but marked superseded). The reply lists similar memories already stored: if one of them is the " +
+      "same thing now outdated, call again with `replaces`.",
     inputSchema: {
       type: "object",
       properties: {
@@ -61,6 +73,11 @@ export const TOOLS = [
           enum: ["project", "global"],
           description: "'project' (default): applies to the project of `folder`. 'global': applies everywhere.",
         },
+        replaces: { type: "string", description: "Id of a stored memory this one replaces (it no longer holds)." },
+        occurredAt: {
+          type: "string",
+          description: "When the remembered thing happened, if not now (YYYY-MM-DD or ISO datetime).",
+        },
       },
       required: ["text"],
       additionalProperties: false,
@@ -68,7 +85,10 @@ export const TOOLS = [
   },
   {
     name: "nsm_forget",
-    description: "Delete a memory by id (ids are shown by nsm_recall). Use when the user says something no longer holds.",
+    description:
+      "Delete a memory by id (ids are shown by nsm_recall). Only for memories that were wrong or that the user " +
+      "asks to delete. When something has changed (the user changed their mind, a fact moved on), use " +
+      "nsm_remember with `replaces` instead: it keeps the history, so questions about the past still work.",
     inputSchema: {
       type: "object",
       properties: { id: { type: "string", description: "The memory id." } },
@@ -127,19 +147,33 @@ export async function handle(store: MemoryStore, req: Req): Promise<Res | null> 
           case "nsm_recall": {
             const query = String(args.query ?? "").trim();
             if (!query) return err(-32602, "query is required");
-            const r = await store.recall(query, typeof args.k === "number" ? args.k : undefined, { folder: folderArg(args) });
-            return text(r.prompt, { project: r.project, pinned: r.pinned, memories: r.memories, latencyMs: Math.round(r.latencyMs), neural: r.neural });
+            let time;
+            try {
+              time = { after: parseDateArg(args.after), before: parseDateArg(args.before), asOf: parseDateArg(args.asOf, true) };
+            } catch (e) {
+              return err(-32602, (e as Error).message);
+            }
+            const r = await store.recall(query, typeof args.k === "number" ? args.k : undefined, { folder: folderArg(args), time });
+            return text(r.prompt, { project: r.project, pinned: r.pinned, memories: r.memories, time: r.time, latencyMs: Math.round(r.latencyMs), neural: r.neural });
           }
           case "nsm_remember": {
             const t = String(args.text ?? "").trim();
             if (!t) return err(-32602, "text is required");
+            let occurredAt;
+            try {
+              occurredAt = parseDateArg(args.occurredAt);
+            } catch (e) {
+              return err(-32602, (e as Error).message);
+            }
             const r = await store.remember(t, {
               pinned: args.pinned === true,
               source: typeof args.source === "string" ? args.source : "mcp",
               folder: folderArg(args),
               scope: args.scope === "global" ? "global" : args.scope === "project" ? "project" : undefined,
+              replaces: typeof args.replaces === "string" && args.replaces.trim() ? args.replaces.trim() : undefined,
+              occurredAt,
             });
-            return text(r.duplicate ? `already remembered (id ${r.id}, ${r.project})` : `remembered (id ${r.id}, ${r.project})`, r);
+            return text(rememberText(r), r);
           }
           case "nsm_forget": {
             const fid = String(args.id ?? "");
@@ -147,12 +181,13 @@ export async function handle(store: MemoryStore, req: Req): Promise<Res | null> 
             return text(done ? `forgot ${fid}` : `no memory with id ${fid}`, { forgotten: done });
           }
           case "nsm_list": {
+            // Superseded memories are listed with a marker; nothing is hidden.
             const items = store.list({
               pinned: typeof args.pinned === "boolean" ? args.pinned : undefined,
               limit: typeof args.limit === "number" ? args.limit : 50,
             });
             return text(
-              items.length ? items.map((m) => `• (${m.createdAt.slice(0, 10)})${m.pinned ? " [pinned]" : ""} [${m.project}] ${m.text}  [id: ${m.id}]`).join("\n") : "(no memories)",
+              items.length ? items.map((m) => `• (${m.createdAt.slice(0, 10)})${m.pinned ? " [pinned]" : ""}${m.supersededBy ? ` [superseded by ${m.supersededBy}]` : ""} [${m.project}] ${m.text}  [id: ${m.id}]`).join("\n") : "(no memories)",
               { memories: items }
             );
           }
@@ -166,6 +201,16 @@ export async function handle(store: MemoryStore, req: Req): Promise<Res | null> 
   } catch (e) {
     return err(-32603, (e as Error).message);
   }
+}
+
+function rememberText(r: { id: string; duplicate: boolean; project: string; similar: SimilarMemory[]; replaced: string | null }): string {
+  let s = r.duplicate ? `already remembered (id ${r.id}, ${r.project})` : `remembered (id ${r.id}, ${r.project})`;
+  if (r.replaced) s += `; ${r.replaced} marked superseded`;
+  if (r.similar.length) {
+    s += "\nSimilar memories already stored (if one is the same thing and now outdated, call nsm_remember again with replaces=<its id>):\n" +
+      r.similar.map((m) => `• (${m.occurredAt.slice(0, 10)}) ${m.text}${m.superseded ? " [superseded]" : ""}  [id: ${m.id}]`).join("\n");
+  }
+  return s;
 }
 
 /** Run the server on this process's stdin/stdout until stdin closes. */

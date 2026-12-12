@@ -1,4 +1,4 @@
-import { MemoryDB, searchTokens, type MemoryRecord } from "./db.js";
+import { MemoryDB, searchTokens, type MemoryRecord, type TimeFilter } from "./db.js";
 import { initialStrength, type Importance } from "./lifecycle/strength.js";
 import type { NeuralConfig } from "./neural/types.js";
 
@@ -45,6 +45,8 @@ export interface SearchOptions {
    * without one.
    */
   episodes?: { topSeeds?: number; radius?: number } | false;
+  /** Only memories inside these time bounds, applied inside every leg so out-of-range memories never fill the pool. */
+  time?: TimeFilter;
 }
 
 export interface Hit {
@@ -96,6 +98,8 @@ export class Retriever {
       state: "active",
       archivedAt: null,
       project: options.project ?? null,
+      supersededBy: null,
+      supersededAt: null,
     };
     this.db.insert(memory);
     return memory;
@@ -131,15 +135,15 @@ export class Retriever {
     if (embedder) {
       const [qv] = await embedder.embed([query], "query");
       const weight = this.neural.denseWeight ?? 2;
-      this.db.searchDense(qv!, this.neural.denseLimit ?? seeds).forEach((id, r) => add(id, weight / (RRF_K + r + 1), `Dense (rank ${r + 1})`));
+      this.db.searchDense(qv!, this.neural.denseLimit ?? seeds, options.time).forEach((id, r) => add(id, weight / (RRF_K + r + 1), `Dense (rank ${r + 1})`));
     }
-    this.db.searchBM25(query, seeds * 2, this.legs.prefix).forEach((id, r) => add(id, 1 / (RRF_K + r + 1), `BM25 (rank ${r + 1})`));
+    this.db.searchBM25(query, seeds * 2, this.legs.prefix, options.time).forEach((id, r) => add(id, 1 / (RRF_K + r + 1), `BM25 (rank ${r + 1})`));
     if (this.legs.substring) {
-      this.db.searchSubstrings(searchTokens(query), seeds * 2).forEach((h, r) =>
+      this.db.searchSubstrings(searchTokens(query), seeds * 2, options.time).forEach((h, r) =>
         add(h.id, (1 + h.count * 0.75) / (RRF_K + r + 1), `Keyword match (${h.count} hits)`));
     }
     if (this.legs.phrase) {
-      this.db.searchPhrases(query, seeds * 2).forEach((id, r) => add(id, 1 / (RRF_K + r + 1), `Phrase (rank ${r + 1})`));
+      this.db.searchPhrases(query, seeds * 2, options.time).forEach((id, r) => add(id, 1 / (RRF_K + r + 1), `Phrase (rank ${r + 1})`));
     }
 
     let hits: Hit[] = [];
@@ -152,7 +156,7 @@ export class Retriever {
 
     // 3. Episode neighbours.
     const episodes = options.episodes ?? (embedder ? { topSeeds: 10, radius: 1 } : false);
-    if (episodes) hits = this.expandEpisodes(hits, episodes.topSeeds ?? 10, episodes.radius ?? 1);
+    if (episodes) hits = this.expandEpisodes(hits, episodes.topSeeds ?? 10, episodes.radius ?? 1, options.time);
 
     // 4. Cross-encoder rerank of the top candidates.
     let reranked = false;
@@ -164,7 +168,10 @@ export class Retriever {
         const ordered = head
           .map((h, i) => ({ ...h, score: scores[i]!, reasons: [...h.reasons, `Rerank ${scores[i]!.toFixed(2)}`] }))
           .sort((a, b) => b.score - a.score);
-        hits = [...ordered, ...hits.slice(n)];
+        // Only what the reranker read is returned: every score is then a logit. Keeping the unread tail (episode
+        // neighbours push the pool past n) mixed fused scores (~0.02) into a logit scale, where a sigmoid made
+        // them outrank on-topic memories the reranker had scored below 0.
+        hits = ordered;
         reranked = true;
       }
     }
@@ -173,7 +180,7 @@ export class Retriever {
   }
 
   /** Neighbours of the first `topSeeds` episode hits, inserted after the last of those hits, in seed then ordinal order. */
-  private expandEpisodes(hits: Hit[], topSeeds: number, radius: number): Hit[] {
+  private expandEpisodes(hits: Hit[], topSeeds: number, radius: number, time?: TimeFilter): Hit[] {
     const seeds: { hit: Hit; index: number }[] = [];
     for (let i = 0; i < hits.length && seeds.length < topSeeds; i++) {
       const m = hits[i]!.memory;
@@ -184,7 +191,7 @@ export class Retriever {
     const additions: Hit[] = [];
     for (const { hit } of seeds) {
       const { episode, ordinal, id } = hit.memory;
-      for (const n of this.db.episodeRange(episode!, ordinal! - radius, ordinal! + radius)) {
+      for (const n of this.db.episodeRange(episode!, ordinal! - radius, ordinal! + radius, time)) {
         if (present.has(n.id)) continue;
         present.add(n.id);
         const d = n.ordinal! - ordinal!;
